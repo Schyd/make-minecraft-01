@@ -1,494 +1,431 @@
-// The isle: a voxel grid, its seeded generator, the rim that carves it back and the regrowth that pushes
-// the rim out again. Every block the game shows comes from here; nothing is loaded from disk.
+// The island itself: a seeded 72 x 56 x 72 block grid with one circular, noise-cut floating island.
+// Every column is generated from the same deterministic functions, so trimming the rim and growing it
+// back never invents new terrain: the shore radius is the only living variable.
 //
-// Coordinates: x and z run across the isle, y up. A column is one (x,z) pair; the rim is a distance from the
-// isle's centre, in blocks, and it is what the twist is played against.
+// The twist lives here too: `hasSupport` walks straight down through solid blocks and reports whether
+// the chain ends in natural ground or in air, `addFuse` marks a placed block with an 11-second end time,
+// and `erode` / `regrow` move the shore one ring at a time.
 
-import { AIR, TURF, SOIL, STONE, LUMEN, BLOOM, HEART } from './blocks.js';
-import { fbm2, makeRandom } from './noise.js';
+export const WX = 72;
+export const WY = 56;
+export const WZ = 72;
+export const CX = WX / 2;
+export const CZ = WZ / 2;
 
-export const SX = 72;
-export const SY = 56;
-export const SZ = 72;
-export const CX = SX >> 1;
-export const CZ = SZ >> 1;
-export const BASE_Y = 30;
-/** How far the rim starts from the centre: a little past the widest bulge of the isle. */
-export const START_RIM = 26;
-/** How long a placed block without support below it lasts before it frays away, in seconds. */
-export const FUSE_SECONDS = 11;
+export const AIR = 0;
+export const TURF = 1;
+export const SOIL = 2;
+export const STONE = 3;
+export const REED = 4;
+export const LUMEN = 5;
+export const DRIFT = 6;
+export const HEART = 7;
+
+export const BLOCK_LABEL = ['AIR', 'TURF', 'SOIL', 'STONE', 'REED', 'LUMEN', 'DRIFT', 'HEART'];
+
+export const KIND_IDS = [TURF, SOIL, STONE, REED, LUMEN];
+export const KIND_LABELS = ['TURF', 'SOIL', 'STONE', 'REED', 'LUMEN'];
+
+export const BLOCK_COLOR = {
+  [TURF]: [0.40, 0.63, 0.38],
+  [SOIL]: [0.47, 0.35, 0.29],
+  [STONE]: [0.47, 0.45, 0.57],
+  [REED]: [0.78, 0.72, 0.38],
+  [LUMEN]: [0.45, 0.95, 0.90],
+  [DRIFT]: [0.96, 0.40, 0.80],
+  [HEART]: [1.00, 0.70, 0.32],
+};
+
+export const CHUNK = 24;
+export const CHUNKS_X = Math.ceil(WX / CHUNK);
+export const CHUNKS_Z = Math.ceil(WZ / CHUNK);
+
+function mix(a, b, t) {
+  return a + (b - a) * t;
+}
+
+function hash2(x, z, seed) {
+  let h = Math.imul(x | 0, 374761393) ^ Math.imul(z | 0, 668265263) ^ Math.imul(seed | 0, 1442695041);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+
+function valueNoise(x, z, seed) {
+  const xi = Math.floor(x);
+  const zi = Math.floor(z);
+  const tx = x - xi;
+  const tz = z - zi;
+  const sx = tx * tx * (3 - 2 * tx);
+  const sz = tz * tz * (3 - 2 * tz);
+  const a = hash2(xi, zi, seed);
+  const b = hash2(xi + 1, zi, seed);
+  const c = hash2(xi, zi + 1, seed);
+  const d = hash2(xi + 1, zi + 1, seed);
+  return mix(mix(a, b, sx), mix(c, d, sx), sz);
+}
+
+function fbm(x, z, seed) {
+  return valueNoise(x, z, seed) * 0.58 + valueNoise(x * 2.07, z * 2.07, seed + 11) * 0.28 + valueNoise(x * 4.31, z * 4.31, seed + 29) * 0.14;
+}
+
+export function keyOf(x, y, z) {
+  return `${x},${y},${z}`;
+}
 
 export class World {
-  constructor(seed = 7) {
-    this.seed = seed >>> 0;
-    this.data = new Uint8Array(SX * SY * SZ);
-    /** 1 where the player put the block there (so the anchoring rule and the rim can tell it apart). */
-    this.placed = new Uint8Array(SX * SY * SZ);
-    /** 1 for a scenery rocklet: the rim never eats it. */
-    this.deco = new Uint8Array(SX * SY * SZ);
-    /** Voxel index -> the time its fuse runs out. Only unanchored placed blocks are in here. */
-    this.fuse = new Map();
-    /** The rim's current distance from the centre, in blocks. */
-    this.rim = START_RIM;
-    this.heart = { x: CX + 0.5, y: BASE_Y + 1, z: CZ + 0.5 };
-    this.spawn = { x: CX + 7.5, y: BASE_Y + 3, z: CZ + 0.5 };
-    /** Bumped whenever the block set changes, so the mesher knows to rebuild. */
-    this.revision = 0;
-
-    this.colHas = new Uint8Array(SX * SZ);
-    this.colTop = new Int16Array(SX * SZ);
-    this.colBottom = new Int16Array(SX * SZ);
-    this.colD = new Float32Array(SX * SZ);
-
-    this.refreshColumns();
-    this.generate();
+  constructor(seed) {
+    this.seed = seed | 0;
+    this.data = new Uint8Array(WX * WY * WZ);
+    this.placed = new Map();
+    this.fused = new Map();
+    this.shoreR = 26;
+    this.dirty = new Set();
+    this.allDirty = true;
+    this.bloomSites = [];
   }
-
-  // ---------------------------------------------------------------- access
 
   idx(x, y, z) {
-    return (y * SZ + z) * SX + x;
-  }
-
-  inside(x, y, z) {
-    return x >= 0 && x < SX && y >= 0 && y < SY && z >= 0 && z < SZ;
+    return x + WX * (z + WZ * y);
   }
 
   get(x, y, z) {
-    if (!this.inside(x, y, z)) return AIR;
+    if (x < 0 || x >= WX || y < 0 || y >= WY || z < 0 || z >= WZ) return AIR;
     return this.data[this.idx(x, y, z)];
   }
 
-  set(x, y, z, id) {
-    if (!this.inside(x, y, z)) return;
-    const i = this.idx(x, y, z);
-    if (this.data[i] === id) return;
-    this.data[i] = id;
-    if (id === AIR) {
-      this.placed[i] = 0;
-      this.fuse.delete(i);
-    }
-    this.revision++;
+  set(x, y, z, block) {
+    if (x < 0 || x >= WX || y < 0 || y >= WY || z < 0 || z >= WZ) return;
+    this.data[this.idx(x, y, z)] = block;
+    this.dirty.add(`${Math.floor(x / CHUNK)},${Math.floor(z / CHUNK)}`);
   }
 
-  /** Puts a block the player placed, and drops any fuse it carried. */
-  setByPlayer(x, y, z, id) {
-    if (!this.inside(x, y, z)) return;
-    const i = this.idx(x, y, z);
-    this.data[i] = id;
-    this.placed[i] = 1;
-    this.fuse.delete(i);
-    this.revision++;
-  }
-
-  solid(x, y, z) {
+  isSolid(x, y, z) {
     return this.get(x, y, z) !== AIR;
   }
 
-  // ---------------------------------------------------------------- shape
+  // The silhouette is a slow three-lobed circle: stable per angle, so erosion shaves a ring evenly.
+  edgeRadius(angle) {
+    return this.shoreR + 1.9 * Math.sin(angle * 3 + 1.3) + 1.05 * Math.sin(angle * 7 + 0.2) + 0.55 * Math.sin(angle * 11 + 2.4);
+  }
 
-  /** The isle's outer bulge in the direction of a column: an organic radius, the same for a whole ray. */
-  edgeAt(x, z) {
+  inside(x, z, extra = 0) {
     const dx = x + 0.5 - CX;
     const dz = z + 0.5 - CZ;
-    const a = Math.atan2(dz, dx);
-    const n = fbm2(Math.cos(a) * 1.7 + 31.5, Math.sin(a) * 1.7 + 12.5, this.seed, 3);
-    return 23 + (n - 0.5) * 6;
+    const r = Math.hypot(dx, dz);
+    if (r > this.shoreR + 4) return false;
+    return r <= this.edgeRadius(Math.atan2(dz, dx)) + extra;
   }
 
-  /** The height of a column's top block before anything is built on it. */
-  surfaceAt(x, z) {
-    const hills = fbm2(x * 0.045, z * 0.045, this.seed + 91, 4);
-    const crinkle = fbm2(x * 0.115 + 40, z * 0.115 + 40, this.seed + 17, 3);
-    const d = Math.hypot(x + 0.5 - CX, z + 0.5 - CZ);
-    const dome = Math.max(0, 1 - d / 30) * 2.2;
-    return BASE_Y + Math.round((hills - 0.45) * 10 + (crinkle - 0.5) * 3.4 + dome);
+  columnTop(x, z) {
+    if (!this.inside(x, z)) return -1;
+    const dx = x + 0.5 - CX;
+    const dz = z + 0.5 - CZ;
+    const r = Math.hypot(dx, dz);
+    const n = fbm(x * 0.055 + 11, z * 0.055 + 3, this.seed);
+    const detail = fbm(x * 0.17 + 31, z * 0.17 + 9, this.seed + 13);
+    const bump = 3.6 * Math.exp(-(r * r) / 300);
+    const edgeFall = 4.2 * Math.pow(Math.min(1, r / this.shoreR), 3);
+    const top = 22.2 + 7.4 * n + 2.0 * detail + bump - edgeFall;
+    return Math.max(21, Math.min(35, Math.round(top)));
   }
 
-  /** Recomputes the per-column shape table for the rim as it stands. */
-  refreshColumns() {
-    const rim = this.rim;
-    for (let z = 0; z < SZ; z++) {
-      for (let x = 0; x < SX; x++) {
-        const ci = z * SX + x;
-        const d = Math.hypot(x + 0.5 - CX, z + 0.5 - CZ);
-        const edge = this.edgeAt(x, z);
-        const reach = Math.min(edge, rim);
-        this.colD[ci] = d;
-        if (d > reach) {
-          this.colHas[ci] = 0;
-          this.colTop[ci] = 0;
-          this.colBottom[ci] = 0;
-          continue;
-        }
-        const top = this.surfaceAt(x, z);
-        const t = Math.max(0, 1 - d / Math.max(1, rim));
-        const depth = 2 + Math.round(20 * Math.pow(t, 1.3));
-        this.colHas[ci] = 1;
-        this.colTop[ci] = top;
-        this.colBottom[ci] = top - depth;
-      }
-    }
+  columnBottom(top, x, z) {
+    const dx = x + 0.5 - CX;
+    const dz = z + 0.5 - CZ;
+    const r = Math.hypot(dx, dz);
+    const thick = 7 + 13 * Math.max(0, 1 - r / (this.shoreR + 1));
+    const bottom = top - Math.round(thick + 1.5 * fbm(x * 0.13, z * 0.13, this.seed + 5));
+    return Math.max(6, bottom);
   }
 
-  /** The natural block a column holds `depthFromTop` blocks below its surface. */
-  blockForDepth(depthFromTop) {
-    if (depthFromTop === 0) return TURF;
-    if (depthFromTop <= 2) return SOIL;
-    return STONE;
-  }
-
-  // ---------------------------------------------------------------- generation
-
-  generate() {
-    const rand = makeRandom(this.seed * 7919 + 13);
-    this.fillNatural();
-    this.carveHeartPad();
-    this.scatterVaults(rand);
-    this.scatterBlooms(rand, 10);
-    this.scatterBoulders(rand, 12);
-    this.scatterRocklets(rand);
-    this.refreshColumns();
-    this.revision++;
-  }
-
-  /** Fills every column's natural blocks for the rim as it stands. */
-  fillNatural() {
-    for (let z = 0; z < SZ; z++) {
-      for (let x = 0; x < SX; x++) {
-        const ci = z * SX + x;
-        if (!this.colHas[ci]) continue;
-        const top = this.colTop[ci];
-        for (let y = this.colBottom[ci]; y <= top; y++) {
-          const i = this.idx(x, y, z);
-          this.data[i] = this.blockForDepth(top - y);
-        }
-      }
-    }
-  }
-
-  /**
-   * The Heart's courtyard: a flat stone plaza, the Heart itself as a glowing 5x5 pad at its middle, and four
-   * lumen pillars at the corners, so the one thing you must keep feeding is visible from the far rim.
-   */
-  carveHeartPad() {
-    const top = this.surfaceAt(CX, CZ);
-    for (let dz = -3; dz <= 3; dz++) {
-      for (let dx = -3; dx <= 3; dx++) {
-        const x = CX + dx;
-        const z = CZ + dz;
-        for (let y = top + 1; y <= top + 7; y++) this.set(x, y, z, AIR);
-        this.set(x, top, z, STONE);
-        if (Math.abs(dx) <= 2 && Math.abs(dz) <= 2) this.set(x, top, z, HEART);
-        if (Math.abs(dx) === 3 && Math.abs(dz) === 3) {
-          this.set(x, top + 1, z, LUMEN);
-          this.set(x, top + 2, z, LUMEN);
-          this.set(x, top + 3, z, LUMEN);
-        }
-      }
-    }
-    this.heart = { x: CX + 0.5, y: top + 1.2, z: CZ + 0.5 };
-    this.spawn = { x: CX + 9.5, y: top + 3, z: CZ + 0.5 };
-  }
-
-  /** A driftbloom on top of a column, standing on the turf. */
-  placeBloom(x, z, height = 1) {
-    const ci = z * SX + x;
-    if (!this.colHas[ci]) return false;
-    const top = this.topSolid(x, z);
+  fillColumn(x, z) {
+    const top = this.columnTop(x, z);
     if (top < 0) return false;
-    for (let k = 1; k <= height; k++) this.set(x, top + k, z, BLOOM);
+    const bottom = this.columnBottom(top, x, z);
+    for (let y = bottom; y <= top; y += 1) {
+      let block = STONE;
+      if (y === top) block = TURF;
+      else if (y >= top - 2) block = SOIL;
+      if (y < top - 2 && y > bottom + 1 && hash2(x * 7 + y, z * 5 - y, this.seed + 17) > 0.986) block = LUMEN;
+      this.data[this.idx(x, y, z)] = block;
+    }
     return true;
   }
 
-  /** The highest solid block of a column, or -1. */
-  topSolid(x, z) {
-    for (let y = SY - 1; y >= 0; y--) {
-      if (this.solid(x, y, z)) return y;
+  generate() {
+    this.data.fill(AIR);
+    this.placed.clear();
+    this.fused.clear();
+    this.dirty.clear();
+    this.allDirty = true;
+    this.shoreR = 26;
+    this.bloomSites = [];
+
+    for (let z = 0; z < WZ; z += 1) {
+      for (let x = 0; x < WX; x += 1) {
+        if (this.inside(x, z)) this.fillColumn(x, z);
+      }
     }
-    return -1;
+
+    // Exposed stone on the steep shoulders, so the island reads as layered rock under the turf.
+    for (let z = 1; z < WZ - 1; z += 1) {
+      for (let x = 1; x < WX - 1; x += 1) {
+        const top = this.columnTop(x, z);
+        if (top < 0) continue;
+        let lowest = top;
+        for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+          const near = this.columnTop(x + dx, z + dz);
+          if (near >= 0) lowest = Math.min(lowest, near);
+        }
+        if (top - lowest >= 2) this.data[this.idx(x, top, z)] = STONE;
+      }
+    }
+
+    // A flat plateau around the heart, cut into the tallest ground so the landmark is visible from the rim.
+    const cx = Math.floor(CX);
+    const cz = Math.floor(CZ);
+    const ht = this.columnTop(cx, cz);
+    for (let dz = -7; dz <= 7; dz += 1) {
+      for (let dx = -7; dx <= 7; dx += 1) {
+        if (dx * dx + dz * dz > 21) continue;
+        const x = cx + dx;
+        const z = cz + dz;
+        if (x < 0 || x >= WX || z < 0 || z >= WZ) continue;
+        for (let y = ht + 1; y <= Math.min(WY - 1, ht + 8); y += 1) this.data[this.idx(x, y, z)] = AIR;
+        for (let y = Math.max(0, ht - 5); y <= ht; y += 1) {
+          if (this.get(x, y, z) === AIR) this.data[this.idx(x, y, z)] = STONE;
+        }
+        this.data[this.idx(x, ht, z)] = STONE;
+      }
+    }
+    for (let dz = -7; dz <= 7; dz += 1) {
+      for (let dx = -7; dx <= 7; dx += 1) {
+        const d = dx * dx + dz * dz;
+        if (d <= 21 && d > 8.6) this.data[this.idx(cx + dx, ht, cz + dz)] = TURF;
+      }
+    }
+
+    // Heart plinth: a flush stone dais with four lumen pylons, two blocks tall.
+    for (let dz = -3; dz <= 3; dz += 1) {
+      for (let dx = -3; dx <= 3; dx += 1) {
+        if (dx * dx + dz * dz > 8.6) continue;
+        const x = cx + dx;
+        const z = cz + dz;
+        this.set(x, ht, z, STONE);
+        for (let y = ht + 1; y < ht + 4; y += 1) if (this.get(x, y, z) !== AIR) this.set(x, y, z, AIR);
+      }
+    }
+    this.set(cx, ht + 1, cz, HEART);
+    this.set(cx, ht + 2, cz, HEART);
+    for (const [dx, dz] of [[-2, -2], [2, -2], [-2, 2], [2, 2]]) {
+      this.set(cx + dx, ht + 1, cz + dz, LUMEN);
+      this.set(cx + dx, ht + 2, cz + dz, LUMEN);
+      for (let y = ht + 3; y < ht + 4; y += 1) this.set(cx + dx, y, cz + dz, AIR);
+    }
+
+    // Reed tufts: clusters on the inland flats, nothing solid, just silhouette.
+    for (let z = 2; z < WZ - 2; z += 1) {
+      for (let x = 2; x < WX - 2; x += 1) {
+        if (!this.inside(x, z, -7)) continue;
+        if (hash2(x, z, this.seed + 71) < 0.958) continue;
+        const top = this.columnTop(x, z);
+        if (top < 0 || this.get(x, top + 1, z) !== AIR) continue;
+        if (this.get(x, top, z) !== TURF && this.get(x, top, z) !== SOIL) continue;
+        if (Math.hypot(x - cx, z - cz) < 6) continue;
+        this.set(x, top + 1, z, REED);
+      }
+    }
+
+    // Four blooms at the rim to start the loop.
+    for (const a of [0.35, 1.95, 3.35, 5.05]) this.seedBloom(a);
   }
 
-  /** Driftblooms out past the Heart's reach: the reason to leave the middle and bridge the rim. */
-  scatterBlooms(rand, count) {
-    let placed = 0;
-    let guard = 0;
-    while (placed < count && guard++ < 400) {
-      const a = rand() * Math.PI * 2;
-      const r = 10 + rand() * (this.rim - 13);
-      if (r <= 9) continue;
-      const x = Math.floor(CX + Math.cos(a) * r);
-      const z = Math.floor(CZ + Math.sin(a) * r);
-      if (!this.inside(x, 1, z)) continue;
-      if (!this.placeBloom(x, z, rand() < 0.35 ? 2 : 1)) continue;
-      placed++;
-    }
-    return placed;
-  }
-
-  /** A driftbloom near the rim's edge right now, so the next one is always a trip. */
-  placeBloomAtRim(rand) {
-    for (let attempt = 0; attempt < 60; attempt++) {
-      const a = rand() * Math.PI * 2;
-      const r = Math.max(6, this.rim - 1.5 - rand() * 3);
-      const x = Math.floor(CX + Math.cos(a) * r);
-      const z = Math.floor(CZ + Math.sin(a) * r);
-      if (!this.inside(x, 1, z)) continue;
-      const ci = z * SX + x;
-      if (!this.colHas[ci]) continue;
-      const top = this.topSolid(x, z);
+  seedBloom(angle) {
+    for (let step = 0; step < 12; step += 1) {
+      const r = this.edgeRadius(angle) - 1.7 - step * 0.8;
+      const x = Math.floor(CX + Math.cos(angle) * r);
+      const z = Math.floor(CZ + Math.sin(angle) * r);
+      if (x < 1 || x >= WX - 1 || z < 1 || z >= WZ - 1) continue;
+      const top = this.columnTop(x, z);
       if (top < 0) continue;
-      this.set(x, top + 1, z, BLOOM);
+      if (this.get(x, top, z) === AIR) continue;
+      if (this.get(x, top + 1, z) !== AIR) continue;
+      this.set(x, top + 1, z, DRIFT);
+      this.bloomSites.push({ x, y: top + 1, z });
       return { x, y: top + 1, z };
     }
     return null;
   }
 
-  /** Pocketed treasure in the stone: a lumen vein and a buried bloom to dig for. */
-  scatterVaults(rand) {
-    for (let n = 0; n < 5; n++) {
-      const a = rand() * Math.PI * 2;
-      const r = 6 + rand() * (this.rim - 12);
-      const x = Math.floor(CX + Math.cos(a) * r);
-      const z = Math.floor(CZ + Math.sin(a) * r);
-      const ci = z * SX + x;
-      if (!this.colHas[ci]) continue;
-      const depth = 4 + Math.floor(rand() * 5);
-      const y = this.colTop[ci] - depth;
-      if (y <= this.colBottom[ci] + 1) continue;
-      this.set(x, y, z, BLOOM);
-      this.set(x + 1, y, z, LUMEN);
-      this.set(x - 1, y, z, LUMEN);
-      this.set(x, y + 1, z, LUMEN);
-    }
-  }
-
-  /** Stone lumps breaking the turf line, so the surface is not a lawn. */
-  scatterBoulders(rand, count) {
-    for (let n = 0; n < count; n++) {
-      const a = rand() * Math.PI * 2;
-      const r = rand() * (this.rim - 4);
-      const x = Math.floor(CX + Math.cos(a) * r);
-      const z = Math.floor(CZ + Math.sin(a) * r);
-      const ci = z * SX + x;
-      if (!this.colHas[ci]) continue;
-      if (Math.abs(x - CX) < 6 && Math.abs(z - CZ) < 6) continue;
-      const top = this.colTop[ci];
-      const size = rand() < 0.6 ? 1 : 2;
-      for (let dz = 0; dz <= size; dz++) {
-        for (let dx = 0; dx <= size; dx++) {
-          if (rand() < 0.3) continue;
-          this.set(x + dx, top + 1, z + dz, STONE);
-        }
+  spawnPoint() {
+    const cx = Math.floor(CX);
+    const cz = Math.floor(CZ);
+    for (let ring = 3; ring < 12; ring += 1) {
+      for (const [dx, dz] of [[ring, 1], [1, ring], [-ring, 1], [1, -ring], [ring, ring], [-ring, ring]]) {
+        const x = cx + dx;
+        const z = cz + dz;
+        const top = this.columnTop(x, z);
+        if (top < 0) continue;
+        if (this.get(x, top + 1, z) !== AIR || this.get(x, top + 2, z) !== AIR) continue;
+        return { x: x + 0.5, y: top + 1.02, z: z + 0.5 };
       }
     }
+    return { x: CX + 0.5, y: 34, z: CZ + 0.5 };
   }
 
-  /** Small rocklets drifting off the isle's shoulder: scenery, and a sense of how far the drop goes. */
-  scatterRocklets(rand) {
-    for (let n = 0; n < 5; n++) {
-      const a = rand() * Math.PI * 2;
-      const r = 30 + rand() * 4;
-      const cx = Math.floor(CX + Math.cos(a) * r);
-      const cz = Math.floor(CZ + Math.sin(a) * r);
-      const cy = 8 + Math.floor(rand() * 30);
-      const size = 1 + Math.floor(rand() * 2);
-      for (let dy = -size; dy <= size; dy++) {
-        for (let dz = -size; dz <= size; dz++) {
-          for (let dx = -size; dx <= size; dx++) {
-            if (Math.abs(dx) + Math.abs(dy) + Math.abs(dz) > size + 1) continue;
-            if (!this.inside(cx + dx, cy + dy, cz + dz)) continue;
-            const i = this.idx(cx + dx, cy + dy, cz + dz);
-            this.data[i] = dy === size ? TURF : STONE;
-            this.deco[i] = 1;
-          }
-        }
-      }
+  // Straight down through solid blocks: natural ground anchors, air does not.
+  hasSupport(x, y, z) {
+    for (let yy = y - 1; yy >= 0; yy -= 1) {
+      const b = this.get(x, yy, z);
+      if (b === AIR) return false;
+      if (!this.placed.has(keyOf(x, yy, z))) return true;
     }
+    return false;
   }
 
-  // ---------------------------------------------------------------- the rim
-
-  /**
-   * Cuts the isle back to a new rim: every column past it is swallowed, and the underside past the new,
-   * thinner lens is trimmed, so the isle keeps its floating-island profile as it shrinks.
-   * Returns a sample of the blocks that went, for debris.
-   */
-  carveRim(rim) {
-    this.rim = rim;
-    this.refreshColumns();
-    const fell = [];
-    const rand = makeRandom(Math.floor(rim * 1000) + this.revision);
-    for (let z = 0; z < SZ; z++) {
-      for (let x = 0; x < SX; x++) {
-        const ci = z * SX + x;
-        if (!this.colHas[ci]) {
-          for (let y = 0; y < SY; y++) {
-            const i = this.idx(x, y, z);
-            const id = this.data[i];
-            if (id === AIR || id === HEART || this.deco[i]) continue;
-            if (rand() < 0.12) fell.push({ x, y, z, id });
-            this.data[i] = AIR;
-            this.placed[i] = 0;
-            this.fuse.delete(i);
-          }
-          continue;
-        }
-        const bottom = this.colBottom[ci];
-        for (let y = 0; y < bottom; y++) {
-          const i = this.idx(x, y, z);
-          const id = this.data[i];
-          if (id === AIR || id === HEART || this.deco[i] || this.placed[i]) continue;
-          if (rand() < 0.05) fell.push({ x, y, z, id });
-          this.data[i] = AIR;
-        }
-      }
-    }
-    this.revision++;
-    return fell;
+  addFuse(x, y, z, end) {
+    this.set(x, y, z, this.get(x, y, z));
+    this.fused.set(keyOf(x, y, z), end);
+    this.dirty.add(`${Math.floor(x / CHUNK)},${Math.floor(z / CHUNK)}`);
   }
 
-  /**
-   * Pushes the rim out: every column the isle once held up to `rim` is grown back, into the air only, so a
-   * player's own build is never overwritten and a dug shaft stays dug.
-   */
-  regrowTo(rim) {
-    this.rim = rim;
-    this.refreshColumns();
-    let grown = 0;
-    for (let z = 0; z < SZ; z++) {
-      for (let x = 0; x < SX; x++) {
-        const ci = z * SX + x;
-        if (!this.colHas[ci]) continue;
-        const top = this.colTop[ci];
-        for (let y = this.colBottom[ci]; y <= top; y++) {
-          const i = this.idx(x, y, z);
-          if (this.data[i] !== AIR) continue;
-          this.data[i] = this.blockForDepth(top - y);
-          this.placed[i] = 0;
-          grown++;
-        }
-      }
-    }
-    this.revision++;
-    return grown;
+  clearFuse(x, y, z) {
+    this.fused.delete(keyOf(x, y, z));
   }
 
-  // ---------------------------------------------------------------- anchoring and fuses
-
-  /**
-   * Re-reads one column's support chain from the ground up: a placed block is anchored only when the block
-   * under it is natural ground or another anchored placed block. Anchored blocks hold; the rest carry a fuse.
-   * Building a pillar up from the isle therefore holds; a bridge out over the void does not.
-   */
-  reanchorColumn(x, z, now) {
-    let support = false;
-    for (let y = 0; y < SY; y++) {
-      const i = this.idx(x, y, z);
-      const id = this.data[i];
-      if (id === AIR) {
-        support = false;
-        continue;
-      }
-      if (id === HEART || !this.placed[i]) {
-        support = true;
-        continue;
-      }
-      if (support) {
-        this.fuse.delete(i);
-        support = true;
-      } else {
-        if (!this.fuse.has(i)) this.fuse.set(i, now + FUSE_SECONDS);
-        support = false;
-      }
-    }
-  }
-
-  /** Re-reads every column that has a placed block in it. */
-  reanchorAll(now) {
-    for (let z = 0; z < SZ; z++) {
-      for (let x = 0; x < SX; x++) {
-        this.reanchorColumn(x, z, now);
-      }
-    }
-    this.revision++;
-  }
-
-  /** Takes away every placed block whose fuse has run out. Returns what went. */
   expireFuses(now) {
     const gone = [];
-    for (const [i, at] of this.fuse) {
-      if (at > now) continue;
-      const x = i % SX;
-      const y = Math.floor(i / (SX * SZ));
-      const z = Math.floor(i / SX) % SZ;
-      const id = this.data[i];
-      gone.push({ x, y, z, id });
-      this.data[i] = AIR;
-      this.placed[i] = 0;
-      this.fuse.delete(i);
-      this.reanchorColumn(x, z, now);
+    for (const [k, end] of this.fused) {
+      if (end > now) continue;
+      const [x, y, z] = k.split(',').map(Number);
+      const id = this.get(x, y, z);
+      this.fused.delete(k);
+      this.placed.delete(k);
+      if (id !== AIR) {
+        this.set(x, y, z, AIR);
+        gone.push({ x, y, z, id });
+      }
     }
-    if (gone.length) this.revision++;
     return gone;
   }
 
-  /** How much fuse a placed block has left, 0 when it is anchored, -1 when it is not placed at all. */
-  fuseLeft(index, now) {
-    const at = this.fuse.get(index);
-    if (at === undefined) return 0;
-    return Math.max(0, at - now);
+  // One ring of natural ground leaves the isle; player-placed blocks and driftbloom stay put.
+  erode(amount) {
+    this.shoreR = Math.max(13.5, this.shoreR - amount);
+    let removed = 0;
+    for (let z = 0; z < WZ; z += 1) {
+      for (let x = 0; x < WX; x += 1) {
+        if (this.inside(x, z)) continue;
+        const top = this.columnTop(x, z);
+        const from = top < 0 ? WY - 1 : Math.min(WY - 1, top + 2);
+        for (let y = from; y >= 4; y -= 1) {
+          const b = this.get(x, y, z);
+          if (b === AIR || b === HEART || b === DRIFT) continue;
+          if (this.placed.has(keyOf(x, y, z))) continue;
+          this.set(x, y, z, AIR);
+          removed += 1;
+        }
+      }
+    }
+    this.allDirty = true;
+    return removed;
   }
 
-  // ---------------------------------------------------------------- raycast
+  // The offering grows the shore by whole blocks; only fully empty columns get terrain back.
+  regrow(amount) {
+    this.shoreR = Math.min(33, this.shoreR + amount);
+    const before = this.shoreR;
+    let grown = 0;
+    for (let z = 0; z < WZ; z += 1) {
+      for (let x = 0; x < WX; x += 1) {
+        if (!this.inside(x, z)) continue;
+        if (!this.columnEmpty(x, z)) continue;
+        if (this.fillColumn(x, z)) grown += 1;
+      }
+    }
+    this.allDirty = true;
+    return { grown, shoreR: before };
+  }
 
-  /**
-   * Steps a ray through the grid (Amanatides & Woo) and returns the first solid block, with the face normal
-   * it was hit through. Null when the ray reaches maxDist without hitting anything.
-   */
+  columnEmpty(x, z) {
+    for (let y = 3; y < WY; y += 1) if (this.get(x, y, z) !== AIR) return false;
+    return true;
+  }
+
   raycast(ox, oy, oz, dx, dy, dz, maxDist) {
     let x = Math.floor(ox);
     let y = Math.floor(oy);
     let z = Math.floor(oz);
-    const stepX = dx >= 0 ? 1 : -1;
-    const stepY = dy >= 0 ? 1 : -1;
-    const stepZ = dz >= 0 ? 1 : -1;
-    const invX = dx === 0 ? Infinity : Math.abs(1 / dx);
-    const invY = dy === 0 ? Infinity : Math.abs(1 / dy);
-    const invZ = dz === 0 ? Infinity : Math.abs(1 / dz);
-    let tMaxX = dx === 0 ? Infinity : ((dx > 0 ? x + 1 - ox : ox - x) * invX);
-    let tMaxY = dy === 0 ? Infinity : ((dy > 0 ? y + 1 - oy : oy - y) * invY);
-    let tMaxZ = dz === 0 ? Infinity : ((dz > 0 ? z + 1 - oz : oz - z) * invZ);
+    const stepX = dx > 0 ? 1 : dx < 0 ? -1 : 0;
+    const stepY = dy > 0 ? 1 : dy < 0 ? -1 : 0;
+    const stepZ = dz > 0 ? 1 : dz < 0 ? -1 : 0;
+    const tDeltaX = stepX === 0 ? Infinity : Math.abs(1 / dx);
+    const tDeltaY = stepY === 0 ? Infinity : Math.abs(1 / dy);
+    const tDeltaZ = stepZ === 0 ? Infinity : Math.abs(1 / dz);
+    let tMaxX = stepX === 0 ? Infinity : ((stepX > 0 ? x + 1 - ox : ox - x) / Math.abs(dx));
+    let tMaxY = stepY === 0 ? Infinity : ((stepY > 0 ? y + 1 - oy : oy - y) / Math.abs(dy));
+    let tMaxZ = stepZ === 0 ? Infinity : ((stepZ > 0 ? z + 1 - oz : oz - z) / Math.abs(dz));
     let nx = 0;
     let ny = 0;
     let nz = 0;
-    let t = 0;
-    for (let guard = 0; guard < 256 && t <= maxDist; guard++) {
-      const id = this.get(x, y, z);
-      if (id !== AIR) return { x, y, z, id, nx, ny, nz, dist: t };
-      if (tMaxX <= tMaxY && tMaxX <= tMaxZ) {
+    let travelled = 0;
+    for (let i = 0; i < 48; i += 1) {
+      const here = this.get(x, y, z);
+      if (here !== AIR) return { x, y, z, id: here, nx, ny, nz, dist: travelled };
+      if (tMaxX < tMaxY && tMaxX < tMaxZ) {
         x += stepX;
-        t = tMaxX;
-        tMaxX += invX;
+        travelled = tMaxX;
+        tMaxX += tDeltaX;
         nx = -stepX;
         ny = 0;
         nz = 0;
-      } else if (tMaxY <= tMaxZ) {
+      } else if (tMaxY < tMaxZ) {
         y += stepY;
-        t = tMaxY;
-        tMaxY += invY;
+        travelled = tMaxY;
+        tMaxY += tDeltaY;
         nx = 0;
         ny = -stepY;
         nz = 0;
       } else {
         z += stepZ;
-        t = tMaxZ;
-        tMaxZ += invZ;
+        travelled = tMaxZ;
+        tMaxZ += tDeltaZ;
         nx = 0;
         ny = 0;
         nz = -stepZ;
       }
+      if (travelled > maxDist) return null;
+      if (y < 0 || y >= WY) return null;
     }
     return null;
+  }
+
+  consumeDirty() {
+    if (this.allDirty) {
+      this.allDirty = false;
+      this.dirty.clear();
+      return null;
+    }
+    const list = Array.from(this.dirty);
+    this.dirty.clear();
+    return list;
+  }
+
+  nearestBloom(x, y, z) {
+    let best = null;
+    let bestDist = Infinity;
+    for (let yy = 0; yy < WY; yy += 1) {
+      for (let zz = 0; zz < WZ; zz += 1) {
+        for (let xx = 0; xx < WX; xx += 1) {
+          if (this.data[this.idx(xx, yy, zz)] !== DRIFT) continue;
+          const d = Math.hypot(xx + 0.5 - x, yy + 0.5 - y, zz + 0.5 - z);
+          if (d < bestDist) {
+            bestDist = d;
+            best = { x: xx, y: yy, z: zz };
+          }
+        }
+      }
+    }
+    return best ? { ...best, dist: bestDist } : null;
   }
 }

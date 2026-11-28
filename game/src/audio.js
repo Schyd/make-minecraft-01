@@ -1,128 +1,175 @@
-// The isle's voice: every sound is synthesised at run time with WebAudio, so the game ships no audio file
-// and loads nothing. Short, warm, and a little out of tune, like a place that is falling apart.
+// A small synth: no samples, no files. Wind is filtered noise, the ambient pad is two detuned triangles,
+// and every event is a short envelope of oscillators or noise. Nothing starts until BEGIN (a user gesture).
 
-export class Audio {
+export class IsleAudio {
   constructor() {
     this.ctx = null;
     this.master = null;
-    this.noise = null;
-    this.muted = false;
+    this.wind = null;
+    this.enabled = true;
   }
 
-  /** Builds the context on the first gesture the browser will let us (autoplay rules). */
-  awake() {
-    if (this.ctx !== null) {
+  start() {
+    if (this.ctx) {
       if (this.ctx.state === 'suspended') this.ctx.resume();
-      return this.ctx;
+      return;
     }
     const Ctor = window.AudioContext || window.webkitAudioContext;
-    if (Ctor === undefined) return null;
+    if (!Ctor) {
+      this.enabled = false;
+      return;
+    }
     const ctx = new Ctor();
-    const master = ctx.createGain();
-    master.gain.value = 0.5;
-    master.connect(ctx.destination);
-    // One second of white noise, reused by every percussive sound.
-    const buffer = ctx.createBuffer(1, Math.floor(ctx.sampleRate), ctx.sampleRate);
-    const channel = buffer.getChannelData(0);
-    for (let i = 0; i < channel.length; i++) channel[i] = Math.random() * 2 - 1;
     this.ctx = ctx;
+    const master = ctx.createGain();
+    master.gain.value = 0.42;
+    master.connect(ctx.destination);
     this.master = master;
-    this.noise = buffer;
-    return ctx;
-  }
 
-  /** A pitched blip with an exponential decay. */
-  tone(freq, duration, gain = 0.3, type = 'sine', slide = 0) {
-    const ctx = this.ctx;
-    if (ctx === null || this.muted) return;
-    const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const amp = ctx.createGain();
-    osc.type = type;
-    osc.frequency.setValueAtTime(freq, now);
-    if (slide !== 0) osc.frequency.exponentialRampToValueAtTime(Math.max(30, freq + slide), now + duration);
-    amp.gain.setValueAtTime(0.0001, now);
-    amp.gain.exponentialRampToValueAtTime(gain, now + 0.012);
-    amp.gain.exponentialRampToValueAtTime(0.0001, now + duration);
-    osc.connect(amp);
-    amp.connect(this.master);
-    osc.start(now);
-    osc.stop(now + duration + 0.02);
-  }
-
-  /** A filtered noise burst, for digging and for things falling apart. */
-  burst(duration, frequency, gain = 0.3, q = 1) {
-    const ctx = this.ctx;
-    if (ctx === null || this.muted || this.noise === null) return;
-    const now = ctx.currentTime;
-    const source = ctx.createBufferSource();
-    source.buffer = this.noise;
+    // A slow, breathing pad underneath everything.
+    const padGain = ctx.createGain();
+    padGain.gain.value = 0.045;
     const filter = ctx.createBiquadFilter();
-    filter.type = 'bandpass';
-    filter.frequency.setValueAtTime(frequency, now);
-    filter.frequency.exponentialRampToValueAtTime(Math.max(60, frequency * 0.45), now + duration);
-    filter.Q.value = q;
-    const amp = ctx.createGain();
-    amp.gain.setValueAtTime(0.0001, now);
-    amp.gain.exponentialRampToValueAtTime(gain, now + 0.008);
-    amp.gain.exponentialRampToValueAtTime(0.0001, now + duration);
-    source.connect(filter);
-    filter.connect(amp);
-    amp.connect(this.master);
-    source.start(now);
-    source.stop(now + duration + 0.02);
+    filter.type = 'lowpass';
+    filter.frequency.value = 620;
+    padGain.connect(filter);
+    filter.connect(master);
+    for (const [freq, detune] of [[110, -7], [164.8, 6], [220, -3]]) {
+      const osc = ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.value = freq;
+      osc.detune.value = detune;
+      osc.connect(padGain);
+      osc.start();
+    }
+    const lfo = ctx.createOscillator();
+    const lfoGain = ctx.createGain();
+    lfo.frequency.value = 0.045;
+    lfoGain.gain.value = 0.02;
+    lfo.connect(lfoGain);
+    lfoGain.connect(padGain.gain);
+    lfo.start();
+
+    // Wind: looping noise through a slowly moving band-pass.
+    const noise = this.noiseBuffer(4);
+    const wind = ctx.createBufferSource();
+    wind.buffer = noise;
+    wind.loop = true;
+    const windFilter = ctx.createBiquadFilter();
+    windFilter.type = 'bandpass';
+    windFilter.frequency.value = 480;
+    windFilter.Q.value = 0.7;
+    const windGain = ctx.createGain();
+    windGain.gain.value = 0.055;
+    wind.connect(windFilter);
+    windFilter.connect(windGain);
+    windGain.connect(master);
+    wind.start();
+    const windLfo = ctx.createOscillator();
+    const windLfoGain = ctx.createGain();
+    windLfo.frequency.value = 0.07;
+    windLfoGain.gain.value = 260;
+    windLfo.connect(windLfoGain);
+    windLfoGain.connect(windFilter.frequency);
+    windLfo.start();
+    this.wind = windGain;
   }
 
-  mine(kind) {
-    const freq = kind === 'stone' ? 620 : kind === 'bloom' ? 1100 : 380;
-    this.burst(0.16, freq, 0.28, 1.2);
-    this.tone(freq * 0.5, 0.09, 0.08, 'triangle', -60);
+  noiseBuffer(seconds) {
+    const ctx = this.ctx;
+    const length = Math.floor(ctx.sampleRate * seconds);
+    const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < length; i += 1) data[i] = Math.random() * 2 - 1;
+    return buffer;
+  }
+
+  tone(freq, type, dur, gain, slideTo = null, delay = 0) {
+    if (!this.ctx) return;
+    const ctx = this.ctx;
+    const t0 = ctx.currentTime + delay;
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, t0);
+    if (slideTo !== null) osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), t0 + dur);
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.exponentialRampToValueAtTime(gain, t0 + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    osc.connect(g);
+    g.connect(this.master);
+    osc.start(t0);
+    osc.stop(t0 + dur + 0.02);
+  }
+
+  burst(dur, gain, freq, delay = 0) {
+    if (!this.ctx) return;
+    const ctx = this.ctx;
+    const t0 = ctx.currentTime + delay;
+    const src = ctx.createBufferSource();
+    src.buffer = this.noiseBuffer(Math.max(0.1, dur));
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(freq, t0);
+    filter.frequency.exponentialRampToValueAtTime(Math.max(120, freq * 0.35), t0 + dur);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(gain, t0);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    src.connect(filter);
+    filter.connect(g);
+    g.connect(this.master);
+    src.start(t0);
+    src.stop(t0 + dur + 0.02);
+  }
+
+  mine() {
+    this.burst(0.13, 0.16, 1600);
+    this.tone(150, 'sine', 0.12, 0.1, 62);
   }
 
   place() {
-    this.tone(300, 0.09, 0.16, 'square', -90);
-    this.burst(0.07, 900, 0.12, 2);
+    this.tone(220, 'square', 0.055, 0.055, 190);
+    this.burst(0.05, 0.06, 2400);
   }
 
-  collect() {
-    const ctx = this.ctx;
-    if (ctx === null || this.muted) return;
-    this.tone(880, 0.18, 0.2, 'sine');
-    setTimeout(() => this.tone(1320, 0.22, 0.16, 'sine'), 70);
-    setTimeout(() => this.tone(1760, 0.3, 0.12, 'sine'), 140);
+  fuse() {
+    this.burst(0.32, 0.09, 3400);
+    this.tone(880, 'sawtooth', 0.2, 0.025, 300);
+  }
+
+  drop() {
+    this.tone(300, 'sine', 0.4, 0.09, 70);
+    this.burst(0.2, 0.06, 700);
+  }
+
+  bloom() {
+    this.tone(660, 'triangle', 0.18, 0.08, 990);
+    this.tone(1320, 'sine', 0.3, 0.04, 1660);
   }
 
   deposit() {
-    const ctx = this.ctx;
-    if (ctx === null || this.muted) return;
-    this.tone(196, 0.9, 0.22, 'sine');
-    setTimeout(() => this.tone(294, 0.8, 0.16, 'sine'), 60);
-    setTimeout(() => this.tone(392, 1.1, 0.13, 'triangle'), 130);
-    this.burst(0.5, 260, 0.14, 0.8);
+    const notes = [523.25, 659.25, 783.99, 1046.5];
+    notes.forEach((f, i) => this.tone(f, 'triangle', 1.1, 0.055, null, i * 0.055));
+    this.burst(0.5, 0.05, 2000);
   }
 
-  crumble() {
-    this.burst(0.55, 220, 0.3, 0.6);
-    this.tone(70, 0.5, 0.16, 'sine', -30);
+  erode() {
+    this.burst(1.0, 0.14, 320);
+    this.tone(58, 'sine', 0.9, 0.1, 36);
   }
 
-  fall() {
-    this.tone(420, 0.9, 0.1, 'sine', -370);
+  heart() {
+    this.tone(92, 'sine', 0.3, 0.05, 70);
+  }
+
+  fail() {
+    this.tone(220, 'sawtooth', 1.3, 0.07, 48);
+    this.tone(146.8, 'triangle', 1.6, 0.06, 32);
+    this.burst(1.1, 0.08, 500);
   }
 
   win() {
-    const notes = [392, 494, 587, 784];
-    notes.forEach((f, i) => setTimeout(() => this.tone(f, 0.9, 0.16, 'triangle'), i * 130));
-  }
-
-  lose() {
-    const notes = [330, 262, 208, 156];
-    notes.forEach((f, i) => setTimeout(() => this.tone(f, 1.1, 0.16, 'sine'), i * 170));
-  }
-
-  /** A warning tick when the rim takes another ring. */
-  rumble() {
-    this.burst(0.9, 140, 0.22, 0.4);
-    this.tone(56, 0.7, 0.14, 'sine', -12);
+    const notes = [392, 523.25, 659.25, 783.99, 1046.5];
+    notes.forEach((f, i) => this.tone(f, 'triangle', 1.6, 0.06, null, i * 0.11));
   }
 }

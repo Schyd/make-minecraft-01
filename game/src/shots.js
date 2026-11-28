@@ -1,133 +1,221 @@
-// Screenshot staging: `?shot=title|play|twist|fail` builds a moment of the game's own world and freezes it,
-// so every screenshot is a real render of the real game. Nothing here is reachable in a normal session.
+// Screenshot scenes built out of the real game. Each one lays actual blocks through the game's own
+// placement rules, stands the player on the result and lets the HUD read the real state.
 
-import { REED, LUMEN, TURF } from './blocks.js';
-import { CX, CZ, SX } from './world.js';
+import { CX, CZ, STONE } from './world.js';
 
-/** Which shot the page asked for, or null when it is a normal session. */
-export function shotName() {
-  const params = new URLSearchParams(window.location.search);
-  return params.get('shot');
+const BLOOM_ANGLES = [0.35, 1.95, 3.35, 5.05];
+
+function orbitCamera(time, frozen = false) {
+  const a = 0.72 + (frozen ? 0 : time * 0.03);
+  return {
+    eye: [CX + Math.cos(a) * 45, 38, CZ + Math.sin(a) * 45],
+    target: [CX - 20, 29, CZ - 9],
+    fov: 66,
+  };
 }
 
-/** The last column of the isle straight south of the Heart, and how high it stands. */
-function southRim(world) {
-  let edgeZ = CZ;
-  for (let z = CZ; z < CZ + 34; z++) {
-    if (world.colHas[z * SX + CX]) edgeZ = z;
-    else break;
+function lookAtPoint(player, x, y, z) {
+  const dx = x - player.x;
+  const dy = y - (player.y + 1.62);
+  const dz = z - player.z;
+  const len = Math.hypot(dx, dy, dz) || 1;
+  player.yaw = Math.atan2(-dx, -dz);
+  player.pitch = Math.asin(Math.max(-1, Math.min(1, dy / len)));
+}
+
+function groundColumn(world, x, z) {
+  for (let y = 54; y >= 0; y -= 1) if (world.isSolid(x, y, z)) return y;
+  return -1;
+}
+
+function standOnBridge(game, angle, radius, pitch) {
+  const { world, player } = game;
+  const x = Math.floor(CX + Math.cos(angle) * radius);
+  const z = Math.floor(CZ + Math.sin(angle) * radius);
+  const top = groundColumn(world, x, z);
+  player.x = x + 0.5;
+  player.z = z + 0.5;
+  player.y = (top < 0 ? 30 : top + 1) + 0.03;
+  player.vy = 0;
+  player.vx = 0;
+  player.vz = 0;
+  player.yaw = Math.atan2(-Math.cos(angle), -Math.sin(angle));
+  player.pitch = pitch;
+  player.onGround = true;
+}
+
+// A walkway flush with the turf inside the rim, then the last ground height carried out over the void.
+function layBridge(game, angle) {
+  const { world } = game;
+  const edge = world.edgeRadius(angle);
+  let y = null;
+  const blocks = [];
+  for (let r = edge - 2.4; r <= edge + 5.6; r += 0.8) {
+    const x = Math.floor(CX + Math.cos(angle) * r);
+    const z = Math.floor(CZ + Math.sin(angle) * r);
+    const top = world.columnTop(x, z);
+    if (y === null) y = top >= 0 ? top : 30;
+    // Cut the corridor flat, then lay the deck at that one height.
+    for (let yy = y + 1; yy <= y + 4; yy += 1) {
+      if (world.get(x, yy, z) !== 0) world.set(x, yy, z, 0);
+    }
+    if (world.get(x, y, z) !== 0) {
+      world.set(x, y, z, STONE);
+      blocks.push({ x, y, z });
+    } else if (game.forcePlace(x, y, z, STONE, 11)) {
+      blocks.push({ x, y, z });
+    }
   }
-  return { x: CX, z: edgeZ, top: world.topSolid(CX, edgeZ) };
+  return { edge, blocks, y };
 }
 
-/** Lays reedweave out from a column toward +z, one level, until it leaves the grid. */
-function layBridge(world, x, z, level, length, now) {
-  const out = [];
-  for (let i = 1; i <= length; i++) {
-    const pz = z + i;
-    if (!world.inside(x, 1, pz)) break;
-    const y = Math.max(level, world.topSolid(x, pz) + 1);
-    world.setByPlayer(x, y, pz, REED);
-    world.reanchorColumn(x, pz, now);
-    out.push({ x, y, z: pz });
+// A watchtower of placed stone: a pillar to the ground and a 3 x 3 deck, all anchored.
+function buildTower(game, x, z) {
+  const { world } = game;
+  const top = groundColumn(world, x, z);
+  if (top < 0) return top;
+  for (let y = top + 1; y <= top + 4; y += 1) {
+    world.set(x, y, z, STONE);
+    world.placed.set(`${x},${y},${z}`, game.time);
   }
-  return out;
+  for (let dz = -1; dz <= 1; dz += 1) {
+    for (let dx = -1; dx <= 1; dx += 1) {
+      if (dx === 0 && dz === 0) continue;
+      const bx = x + dx;
+      const bz = z + dz;
+      const by = groundColumn(world, bx, bz);
+      if (by < 0) continue;
+      world.set(bx, top + 4, bz, STONE);
+      world.placed.set(`${bx},${top + 4},${bz}`, game.time);
+    }
+  }
+  return top;
 }
 
-/**
- * Stages one screenshot scene on the game and hands back the camera to shoot it from, or null to use the
- * drifter's own eye.
- */
-export function applyShot(game, name) {
-  game.frozen = true;
+export function stageShot(name, game, hud) {
+  const { world, player } = game;
+  game.start();
+  game.message = null;
+
   if (name === 'title') {
-    return { x: CX + 43, y: 40, z: CZ + 40, look: [CX, 44, CZ] };
-  }
-
-  game.startRun({ pointerLock: false });
-  const world = game.world;
-  const player = game.player;
-  const twist = game.twist;
-  const now = twist.time;
-
-  if (name === 'play') {
-    // An isle that has been worked: lumen pillars by the Heart, bloom on the ground, a walkway to the rim.
-    for (const [ox, oz] of [[-4, -4], [4, 4], [4, -4], [-4, 4]]) {
-      const px = CX + ox;
-      const pz = CZ + oz;
-      const top = world.topSolid(px, pz);
-      world.setByPlayer(px, top + 1, pz, LUMEN);
-      world.setByPlayer(px, top + 2, pz, LUMEN);
-      world.reanchorColumn(px, pz, now);
-    }
-    world.placeBloom(CX + 6, CZ - 6, 2);
-    world.placeBloom(CX - 7, CZ + 4, 1);
-    world.placeBloom(CX + 10, CZ + 5, 1);
-    game.bloom.banked = 4;
-    game.bloom.carried = 1;
-    twist.heartlight = 68;
-    twist.ringTimer = 5;
-    game.stats.mined = 96;
-    // A reedweave pillar by the east rim, climbed for the view: a build of the player's own, still holding.
-    const px = CX + 17;
-    const pz = CZ + 5;
-    const base = world.topSolid(px, pz);
-    for (let i = 1; i <= 4; i++) {
-      world.setByPlayer(px, base + i, pz, i === 4 ? TURF : REED);
-    }
-    world.reanchorColumn(px, pz, now);
-    player.placeAt(px + 0.5, base + 5.1, pz + 0.5, 0);
-    player.yaw = Math.atan2(-(px - CX), (pz - CZ));
-    player.pitch = -0.24;
-    return null;
-  }
-
-  if (name === 'twist') {
-    // A reedweave bridge out over the void, its fuses nearly spent, with the rim already giving way.
-    const rim = southRim(world);
-    const start = { x: rim.x, z: rim.z - 1, y: world.topSolid(rim.x, rim.z - 1) };
-    const deck = layBridge(world, start.x, start.z, start.y + 1, 11, now);
-    // Two blocks have already let go in the middle of the walk, and the far end is gone.
-    const gone = [...deck.slice(3, 5), ...deck.slice(-2)];
-    for (const b of gone) world.set(b.x, b.y, b.z, 0);
-    // Every fuse is within a few seconds of running out.
-    let k = 0;
-    for (const [index, at] of world.fuse) {
-      world.fuse.set(index, now + 9.2 - k * 0.15);
-      k++;
-    }
-    // Debris where the far end and the rim let go.
-    for (const b of gone) twist.puff(b.x + 0.5, b.y + 0.2, b.z + 0.5, [0.95, 0.5, 0.22], 22, 1.7);
-    for (const p of twist.particles) p.size = 0.3;
-    for (let i = 0; i < 26; i++) {
-      const ang = (i / 26) * Math.PI * 2;
-      const rx = CX + Math.cos(ang) * (twist.rim - 1);
-      const rz = CZ + Math.sin(ang) * (twist.rim - 1);
-      twist.puff(rx, world.topSolid(Math.floor(rx), Math.floor(rz)) + 1, rz, [0.42, 0.71, 0.34], 2, 2.6);
-    }
-    twist.particles.forEach((p, i) => {
-      p.life = p.max * (0.1 + ((i % 9) / 11));
-    });
-    twist.heartlight = 38;
-    game.bloom.banked = 7;
-    game.bloom.carried = 2;
-    game.stats.mined = 212;
-    player.placeAt(start.x + 0.85, start.y + 1.2, start.z - 0.5, 0);
-    player.yaw = Math.PI + 0.09;
-    player.pitch = -0.30;
-    return null;
+    game.mode = 'title';
+    hud.showTitle();
+    game.heartlight = 100;
+    return orbitCamera(0, true);
   }
 
   if (name === 'fail') {
-    game.bloom.banked = 6;
-    game.bloom.carried = 1;
-    game.stats.mined = 143;
-    game.stats.elapsed = 187;
-    twist.rim = 17;
-    twist.heartlight = 9;
-    game.endRun('void');
-    return { x: CX + 6, y: 6, z: CZ + 34, look: [CX, 27, CZ + 2] };
+    game.time = 214;
+    game.stats.mined = 97;
+    game.stats.placed = 41;
+    game.blooms = 7;
+    game.heartlight = 0;
+    game.inventory.bloom = 1;
+    game.mode = 'play';
+    const p = world.spawnPoint();
+    player.x = p.x;
+    player.y = p.y;
+    player.z = p.z;
+    game.end('void');
+    return orbitCamera(0, true);
   }
 
-  return null;
+  if (name === 'play') {
+    const angle = BLOOM_ANGLES[1];
+    const edge = world.edgeRadius(angle);
+    const standR = edge - 6.5;
+    const x = Math.floor(CX + Math.cos(angle) * standR);
+    const z = Math.floor(CZ + Math.sin(angle) * standR);
+    buildTower(game, x, z);
+    const top = groundColumn(world, x, z);
+    player.x = x + 0.5;
+    player.z = z + 0.5;
+    player.y = top + 1 + 0.03;
+    player.vx = 0;
+    player.vy = 0;
+    player.vz = 0;
+
+    // A watchtower deck of placed stone beneath the player's feet.
+    const heart = game.heartPos;
+    if (heart) lookAtPoint(player, heart.x + 0.5, heart.y + 1.2, heart.z + 0.5);
+    player.pitch -= 0.02;
+
+    game.time = 96;
+    game.heartlight = 66;
+    game.blooms = 4;
+    game.stats.mined = 46;
+    game.stats.placed = 33;
+    game.inventory.bloom = 1;
+    game.hotbar[0].count = 19;
+    game.hotbar[1].count = 11;
+    game.hotbar[2].count = 6;
+    game.hotbar[3].count = 4;
+    game.hotbar[4].count = 2;
+    game.selected = 0;
+    game.target = null;
+    game.message = { text: 'BLOOM BANKED 4/12 · SHORE +2.4', until: game.time + 3.2 };
+    game.mode = 'shot';
+    hud.showPlay();
+    hud.update();
+    const eye = player.eye();
+    return { eye: [eye.x, eye.y, eye.z], yaw: player.yaw, pitch: player.pitch, fov: 72 };
+  }
+
+  // fray: watch from a two-block stone perch beside the bridge, above the rim grass.
+  const angle = 2.05;
+  const { edge, y } = layBridge(game, angle);
+  const sideAngle = angle + 0.34;
+  const sx = Math.floor(CX + Math.cos(sideAngle) * (edge - 4.2));
+  const sz = Math.floor(CZ + Math.sin(sideAngle) * (edge - 4.2));
+  const sTop = groundColumn(world, sx, sz);
+  for (let yy = sTop + 1; yy <= sTop + 2; yy += 1) {
+    world.set(sx, yy, sz, STONE);
+    world.placed.set(`${sx},${yy},${sz}`, game.time);
+  }
+  player.x = sx + 0.5;
+  player.z = sz + 0.5;
+  player.y = sTop + 3.02;
+  player.vx = 0;
+  player.vy = 0;
+  player.vz = 0;
+  player.onGround = true;
+  lookAtPoint(
+    player,
+    Math.floor(CX + Math.cos(angle) * (edge + 2.6)) + 0.5,
+    y - 0.4,
+    Math.floor(CZ + Math.sin(angle) * (edge + 2.6)) + 0.5,
+  );
+  player.pitch -= 0.02;
+
+  game.time = 143;
+  game.heartlight = 38;
+  game.blooms = 5;
+  game.stats.mined = 74;
+  game.stats.placed = 33;
+  game.inventory.bloom = 2;
+  game.hotbar[0].count = 19;
+  game.hotbar[1].count = 11;
+  game.hotbar[2].count = 6;
+  game.hotbar[3].count = 4;
+  game.hotbar[4].count = 2;
+  game.selected = 2;
+
+  const live = [];
+  for (const [k] of world.fused) {
+    const [x, y, z] = k.split(',').map(Number);
+    live.push({ x, y, z, k });
+  }
+  live.sort((a, b) => Math.hypot(a.x - CX, a.z - CZ) - Math.hypot(b.x - CX, b.z - CZ));
+  const times = [3.1, 4.6, 6.9, 8.2, 9.9, 10.4];
+  live.forEach((entry, i) => {
+    world.fused.set(entry.k, game.time + (times[i] ?? 10.5));
+    world.set(entry.x, entry.y, entry.z, world.get(entry.x, entry.y, entry.z));
+  });
+  game.target = null;
+  game.message = null;
+  game.mode = 'shot';
+  hud.showPlay();
+  hud.update();
+  const eye = player.eye();
+  return { eye: [eye.x, eye.y, eye.z], yaw: player.yaw, pitch: player.pitch, fov: 74 };
 }
