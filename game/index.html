@@ -1,0 +1,499 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Driftbloom Isle</title>
+<style>
+  :root {
+    --ink: #f8eede;
+    --dim: rgba(248, 238, 222, 0.62);
+    --panel: rgba(18, 12, 30, 0.46);
+    --edge: rgba(255, 226, 200, 0.20);
+    --pink: #ff5fa8;
+    --gold: #ffc46b;
+    --mint: #8fe6b8;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    height: 100%;
+    overflow: hidden;
+    background: #100b1e;
+    color: var(--ink);
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  #view {
+    position: fixed;
+    inset: 0;
+    width: 100vw;
+    height: 100vh;
+    display: block;
+    touch-action: none;
+    cursor: crosshair;
+  }
+  #vignette {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    background: radial-gradient(ellipse at 50% 45%, rgba(0, 0, 0, 0) 42%, rgba(8, 4, 18, 0.55) 100%);
+  }
+  .layer { position: fixed; inset: 0; pointer-events: none; }
+  .hidden { display: none !important; }
+
+  /* ------------------------------------------------------------------ HUD */
+  .hud-top {
+    position: absolute;
+    top: 18px;
+    left: 18px;
+    right: 18px;
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 14px;
+  }
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--edge);
+    border-radius: 12px;
+    padding: 9px 14px;
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    box-shadow: 0 10px 30px rgba(6, 2, 16, 0.35);
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.20em;
+    text-transform: uppercase;
+    color: rgba(248, 238, 222, 0.9);
+  }
+  .brand i {
+    width: 9px;
+    height: 9px;
+    border-radius: 3px;
+    background: var(--pink);
+    box-shadow: 0 0 12px var(--pink);
+    display: block;
+  }
+  .meter { width: 240px; }
+  .meter-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    font-size: 9.5px;
+    font-weight: 800;
+    letter-spacing: 0.22em;
+    color: var(--dim);
+    margin-bottom: 6px;
+  }
+  .meter-row b { color: var(--ink); font-weight: 800; }
+  .bar {
+    height: 8px;
+    border-radius: 6px;
+    background: rgba(255, 235, 220, 0.13);
+    overflow: hidden;
+  }
+  .bar > i {
+    display: block;
+    height: 100%;
+    width: 100%;
+    border-radius: 6px;
+    background: linear-gradient(90deg, #ff7ab0, #ffc46b);
+    box-shadow: 0 0 14px rgba(255, 120, 170, 0.7);
+    transition: width 0.15s linear;
+  }
+  .bar.low > i { background: linear-gradient(90deg, #ff3b5c, #ff8a3b); animation: throb 0.9s ease-in-out infinite; }
+  @keyframes throb { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+  .score { text-align: right; min-width: 118px; }
+  .score b {
+    font-size: 26px;
+    font-weight: 800;
+    line-height: 1;
+    color: var(--ink);
+    font-variant-numeric: tabular-nums;
+  }
+  .score span {
+    display: block;
+    margin-top: 5px;
+    font-size: 9.5px;
+    font-weight: 800;
+    letter-spacing: 0.20em;
+    color: var(--dim);
+  }
+  .hud-sub {
+    position: absolute;
+    top: 78px;
+    left: 18px;
+    display: flex;
+    gap: 18px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: rgba(248, 238, 222, 0.55);
+    text-shadow: 0 2px 8px rgba(8, 4, 18, 0.8);
+  }
+  .hud-sub b { color: var(--ink); }
+  .hud-sub .warn { color: #ff9a6a; }
+
+  #crosshair {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 22px;
+    height: 22px;
+    transform: translate(-50%, -50%);
+    opacity: 0.85;
+  }
+  #crosshair::before, #crosshair::after {
+    content: "";
+    position: absolute;
+    background: rgba(255, 248, 240, 0.9);
+    box-shadow: 0 0 4px rgba(0, 0, 0, 0.8);
+  }
+  #crosshair::before { left: 50%; top: 0; width: 2px; height: 22px; margin-left: -1px; }
+  #crosshair::after { top: 50%; left: 0; height: 2px; width: 22px; margin-top: -1px; }
+
+  .hotbar {
+    position: absolute;
+    left: 50%;
+    bottom: 22px;
+    transform: translateX(-50%);
+    display: flex;
+    gap: 8px;
+  }
+  .slot {
+    width: 62px;
+    height: 66px;
+    border-radius: 12px;
+    background: var(--panel);
+    border: 1px solid var(--edge);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    transition: transform 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease;
+    opacity: 0.72;
+  }
+  .slot .chip {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    box-shadow: inset 0 -5px 0 rgba(0, 0, 0, 0.22), 0 0 12px rgba(0, 0, 0, 0.25);
+  }
+  .slot .key {
+    font-size: 8px;
+    font-weight: 800;
+    letter-spacing: 0.08em;
+    color: var(--dim);
+    white-space: nowrap;
+  }
+  .slot.on {
+    transform: translateY(-6px);
+    opacity: 1;
+    border-color: rgba(255, 190, 140, 0.85);
+    box-shadow: 0 10px 26px rgba(255, 120, 90, 0.25), 0 0 0 1px rgba(255, 190, 140, 0.35) inset;
+  }
+  .slot.on .key { color: var(--ink); }
+
+  #toast {
+    position: absolute;
+    left: 50%;
+    bottom: 108px;
+    transform: translateX(-50%) translateY(6px);
+    padding: 8px 18px;
+    border-radius: 999px;
+    background: rgba(18, 12, 30, 0.6);
+    border: 1px solid var(--edge);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    white-space: nowrap;
+    opacity: 0;
+    transition: opacity 0.25s ease, transform 0.25s ease;
+  }
+  #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  #resume {
+    position: absolute;
+    left: 50%;
+    top: 58%;
+    transform: translateX(-50%);
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.2em;
+    color: rgba(248, 238, 222, 0.8);
+    text-transform: uppercase;
+    text-shadow: 0 2px 10px #000;
+  }
+
+  /* --------------------------------------------------------------- screens */
+  .screen {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: auto;
+  }
+  #title {
+    align-items: flex-start;
+    padding-top: 5vh;
+    background: linear-gradient(
+      180deg,
+      rgba(10, 6, 22, 0.90) 0%,
+      rgba(10, 6, 22, 0.66) 34%,
+      rgba(10, 6, 22, 0.20) 58%,
+      rgba(10, 6, 22, 0.02) 72%,
+      rgba(10, 6, 22, 0.42) 100%
+    );
+  }
+  .title-wrap {
+    text-align: center;
+    max-width: 760px;
+    padding: 0 24px;
+  }
+  .eyebrow {
+    margin: 0 0 14px;
+    font-size: 10.5px;
+    font-weight: 800;
+    letter-spacing: 0.42em;
+    text-transform: uppercase;
+    color: rgba(255, 208, 170, 0.75);
+  }
+  h1 {
+    margin: 0;
+    font-size: clamp(38px, 6.5vw, 82px);
+    line-height: 0.88;
+    font-weight: 900;
+    letter-spacing: -0.035em;
+    text-transform: uppercase;
+    background: linear-gradient(178deg, #fff6ea 12%, #ffb887 52%, #ff5fa8 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    filter: drop-shadow(0 16px 40px rgba(255, 90, 140, 0.35));
+  }
+  .tagline {
+    margin: 14px auto 0;
+    max-width: 560px;
+    font-size: 13.5px;
+    line-height: 1.55;
+    color: rgba(248, 238, 222, 0.84);
+    text-shadow: 0 2px 18px rgba(6, 3, 14, 0.9);
+  }
+  .how {
+    margin: 14px auto 0;
+    display: flex;
+    gap: 22px;
+    justify-content: center;
+    flex-wrap: wrap;
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: rgba(255, 216, 178, 0.82);
+    text-shadow: 0 2px 14px rgba(6, 3, 14, 0.9);
+  }
+  .how b {
+    color: var(--gold);
+    margin-right: 8px;
+  }
+  #startBtn {
+    margin-top: 20px;
+    padding: 14px 40px;
+    border: 0;
+    border-radius: 999px;
+    font: inherit;
+    font-size: 12px;
+    font-weight: 900;
+    letter-spacing: 0.26em;
+    text-transform: uppercase;
+    color: #2a0c1c;
+    background: linear-gradient(180deg, #ffd9a6, #ff9ec4);
+    box-shadow: 0 14px 40px rgba(255, 110, 150, 0.4), inset 0 -3px 0 rgba(160, 40, 90, 0.35);
+    cursor: pointer;
+    transition: transform 0.12s ease, box-shadow 0.12s ease;
+  }
+  #startBtn:hover { transform: translateY(-2px); box-shadow: 0 20px 48px rgba(255, 110, 150, 0.5), inset 0 -3px 0 rgba(160, 40, 90, 0.35); }
+  #startBtn:active { transform: translateY(1px); }
+  .keys {
+    margin: 14px 0 0;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: rgba(248, 238, 222, 0.45);
+  }
+
+  #over {
+    background: radial-gradient(ellipse at 50% 42%, rgba(18, 8, 32, 0.42), rgba(8, 4, 16, 0.90) 72%);
+    backdrop-filter: blur(3px);
+    -webkit-backdrop-filter: blur(3px);
+  }
+  .over-wrap { text-align: center; padding: 0 24px; }
+  #overKicker {
+    margin: 0 0 12px;
+    font-size: 10.5px;
+    font-weight: 800;
+    letter-spacing: 0.40em;
+    text-transform: uppercase;
+    color: rgba(255, 160, 180, 0.8);
+  }
+  #overTitle {
+    margin: 0;
+    font-size: clamp(32px, 5.4vw, 62px);
+    line-height: 0.98;
+    font-weight: 900;
+    letter-spacing: -0.02em;
+    text-transform: uppercase;
+    color: #fff2e6;
+    text-shadow: 0 12px 44px rgba(255, 70, 120, 0.4);
+  }
+  #overBlurb {
+    margin: 16px auto 0;
+    max-width: 480px;
+    font-size: 13.5px;
+    line-height: 1.6;
+    color: rgba(248, 238, 222, 0.7);
+  }
+  .stats {
+    margin: 26px auto 0;
+    display: flex;
+    gap: 10px;
+    justify-content: center;
+    flex-wrap: wrap;
+  }
+  .stats div {
+    min-width: 116px;
+    background: var(--panel);
+    border: 1px solid var(--edge);
+    border-radius: 12px;
+    padding: 12px 16px;
+  }
+  .stats b {
+    display: block;
+    font-size: 24px;
+    font-weight: 800;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+  }
+  .stats span {
+    display: block;
+    margin-top: 6px;
+    font-size: 9px;
+    font-weight: 800;
+    letter-spacing: 0.18em;
+    color: var(--dim);
+  }
+  #againBtn {
+    margin-top: 28px;
+    padding: 14px 38px;
+    border: 1px solid rgba(255, 226, 200, 0.4);
+    border-radius: 999px;
+    font: inherit;
+    font-size: 11.5px;
+    font-weight: 900;
+    letter-spacing: 0.24em;
+    text-transform: uppercase;
+    color: var(--ink);
+    background: rgba(30, 18, 44, 0.7);
+    cursor: pointer;
+    transition: transform 0.12s ease, background 0.12s ease;
+  }
+  #againBtn:hover { transform: translateY(-2px); background: rgba(52, 28, 66, 0.8); }
+
+  #fatal {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #100b1e;
+    color: var(--ink);
+    font-size: 13px;
+    letter-spacing: 0.1em;
+    padding: 32px;
+    text-align: center;
+    pointer-events: auto;
+  }
+</style>
+</head>
+<body>
+<canvas id="view" aria-label="Driftbloom Isle: a floating voxel isle that comes apart at the rim while you mine driftbloom and feed it to the Heart"></canvas>
+<div id="vignette"></div>
+
+<div id="ui" class="layer">
+  <!-- ------------------------------------------------------------------ HUD -->
+  <div id="hud" class="layer hidden">
+    <div class="hud-top">
+      <div class="panel brand"><i></i>Driftbloom Isle</div>
+      <div class="panel meter">
+        <div class="meter-row"><span>Heartlight</span><b id="heartPct">100%</b></div>
+        <div class="bar" id="heartBar"><i id="heartFill"></i></div>
+      </div>
+      <div class="panel score">
+        <b id="banked">0</b>
+        <span id="bankedOf">of 12 bloom banked</span>
+      </div>
+    </div>
+    <div class="hud-sub">
+      <span>Shore <b id="shore">26</b>m</span>
+      <span>In hand <b id="carried">0</b></span>
+      <span id="fuseLine" class="hidden">Fraying <b id="fuseLeft">11</b>s</span>
+      <span>Next bloom <b id="bloomDist">—</b></span>
+    </div>
+    <div id="crosshair"></div>
+    <div id="hotbar" class="hotbar"></div>
+    <div id="toast"></div>
+    <div id="resume" class="hidden">Click to take the mouse back</div>
+  </div>
+
+  <!-- ---------------------------------------------------------------- title -->
+  <div id="title" class="layer screen">
+    <div class="title-wrap">
+      <p class="eyebrow">a voxel sandbox that will not hold still</p>
+      <h1>Driftbloom<br>Isle</h1>
+      <p class="tagline">
+        You are drifting on a little isle in the sky, and its edge is coming apart. Mine driftbloom at
+        the far rim, carry it back, and press it into the Heart — and remember that every block you build
+        over the void frays away in eleven seconds.
+      </p>
+      <div class="how">
+        <span><b>Mine</b>bloom from the far rim</span>
+        <span><b>Bridge</b>the void, fast</span>
+        <span><b>Feed</b>the Heart twelve times</span>
+      </div>
+      <button id="startBtn" type="button">Begin the drift</button>
+      <p class="keys">WASD · Space jump · Shift sprint · Left mine · Right place · 1–5 blocks · R restart · Esc release mouse</p>
+    </div>
+  </div>
+
+  <!-- ----------------------------------------------------------------- over -->
+  <div id="over" class="layer screen hidden">
+    <div class="over-wrap">
+      <p id="overKicker">the drift keeps you</p>
+      <h2 id="overTitle">You fell into the void</h2>
+      <p id="overBlurb">The isle is still falling apart without you.</p>
+      <div class="stats">
+        <div><b id="endBanked">0</b><span>bloom banked</span></div>
+        <div><b id="endMined">0</b><span>blocks mined</span></div>
+        <div><b id="endTime">0:00</b><span>drift time</span></div>
+        <div><b id="endShore">0</b><span>shore left</span></div>
+      </div>
+      <button id="againBtn" type="button">Drift again · R</button>
+    </div>
+  </div>
+</div>
+
+<div id="fatal" class="hidden"></div>
+<script type="module" src="./src/main.js"></script>
+</body>
+</html>
