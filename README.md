@@ -12,6 +12,10 @@ The isle's rim eats a ring of ground every few seconds, and every block you plac
 
 Mine driftbloom at the far rim, carry it back, and press it into the Heart. Each deposit pushes the rim back out, regrows terrain, refills the heartlight, and seeds a new bloom at the edge. Twelve blooms and the isle holds. If the heartlight drains to zero, or you fall off, the watch ends.
 
+## How it was built
+
+Every line is hand-written, with no libraries and no network at runtime — the page loads nothing but its own scripts. The renderer is a small WebGL2 pipeline (chunked meshes, face culling, one shader), and all sound comes from a WebAudio synth patched together in code. Seven block kinds (turf, soil, stone, reedweave, lumen, driftbloom, heart) are the whole palette, and the island is generated once from a single seed, so every session starts from the same place and only the fray changes it.
+
 ## Play
 
 Open `game/index.html` in a desktop browser, or run `node serve.ts` and open http://localhost:8080. No network request, no library, no textures — the renderer (WebGL2) and the sound (WebAudio synth) are hand-written.
