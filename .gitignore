@@ -1,3 +1,5 @@
-# The hand-in main.ts writes; regenerate it with
-#   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+node_modules/
 out/
+output/
+*.log
+.DS_Store

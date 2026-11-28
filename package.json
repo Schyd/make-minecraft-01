@@ -3,5 +3,13 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "license": "MIT"
+  "description": "Driftbloom Isle — a floating voxel sandbox whose rim crumbles while you build outward.",
+  "license": "MIT",
+  "scripts": {
+    "serve": "node serve.ts",
+    "output": "node main.ts"
+  },
+  "engines": {
+    "node": ">=22.18"
+  }
 }
